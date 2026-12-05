@@ -1,0 +1,9 @@
+flwr[simulation]
+flwr-datasets
+datasets
+numpy
+torch
+torchvision
+scikit-learn
+Pillow
+matplotlib
