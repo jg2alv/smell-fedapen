@@ -7,8 +7,8 @@ import torch
 from datasets import Dataset, Features, Image as ImageFeature, Value
 from PIL import Image
 
-from BaselineDataset import BaselineDataset
-from BaselineExperiment import BaselineExperiment, get_params
+from Dataset import ClientDataset
+from Experiment import BaselineExperiment, get_params
 from Model import create_model
 
 
@@ -28,8 +28,8 @@ class DatasetTests(unittest.TestCase):
         )
 
     def test_split_is_reproducible_disjoint_and_complete(self):
-        first = BaselineDataset(self.partition, seed=17, validation_fraction=0.2)
-        second = BaselineDataset(self.partition, seed=17, validation_fraction=0.2)
+        first = ClientDataset(self.partition, seed=17, validation_fraction=0.2)
+        second = ClientDataset(self.partition, seed=17, validation_fraction=0.2)
         train_ids = list(first.train_partition["sample_id"])
         validation_ids = list(first.test_partition["sample_id"])
 
@@ -41,8 +41,8 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(set(train_ids) | set(validation_ids), set(range(25)))
 
     def test_batches_preserve_labels_and_image_dimensions(self):
-        dataset = BaselineDataset(self.partition, batch_size=4, shuffle=False, augment=False)
-        batch = next(iter(dataset.dataloader()))
+        dataset = ClientDataset(self.partition, batch_size=4, shuffle=False, augment=False)
+        batch = next(iter(dataset.train_dataloader()))
 
         self.assertEqual(tuple(batch["image"].shape), (4, 1, 28, 28))
         self.assertEqual(batch["image"].dtype, torch.float32)
@@ -53,21 +53,21 @@ class DatasetTests(unittest.TestCase):
     def test_batch_size_and_worker_configuration_are_respected(self):
         for workers in (0, 1):
             with self.subTest(num_workers=workers):
-                dataset = BaselineDataset(
+                dataset = ClientDataset(
                     self.partition, batch_size=7, num_workers=workers, shuffle=False, augment=False
                 )
-                loader = dataset.dataloader()
+                loader = dataset.train_dataloader()
                 self.assertEqual(loader.batch_size, 7)
                 self.assertEqual(loader.num_workers, workers)
                 sizes = [len(batch["label"]) for batch in loader]
                 self.assertEqual(sizes, [7, 7, 6])
 
     def test_disabling_augmentation_is_deterministic(self):
-        dataset = BaselineDataset(self.partition, augment=False, shuffle=False)
+        dataset = ClientDataset(self.partition, augment=False, shuffle=False)
         torch.manual_seed(1)
-        first = dataset.train()[0]["image"]
+        first = next(iter(dataset.train_dataloader()))["image"][0]
         torch.manual_seed(999)
-        second = dataset.train()[0]["image"]
+        second = next(iter(dataset.train_dataloader()))["image"][0]
         torch.testing.assert_close(first, second, rtol=0, atol=0)
 
         raw = torch.tensor(np.array(dataset.train_partition[0]["image"]), dtype=torch.float32)
@@ -75,10 +75,10 @@ class DatasetTests(unittest.TestCase):
         torch.testing.assert_close(first, expected)
 
     def test_seed_reproduces_training_shuffle(self):
-        first = BaselineDataset(self.partition, seed=71, batch_size=6, augment=False)
-        second = BaselineDataset(self.partition, seed=71, batch_size=6, augment=False)
-        first_order = torch.cat([batch["sample_id"] for batch in first.dataloader()])
-        second_order = torch.cat([batch["sample_id"] for batch in second.dataloader()])
+        first = ClientDataset(self.partition, seed=71, batch_size=6, augment=False)
+        second = ClientDataset(self.partition, seed=71, batch_size=6, augment=False)
+        first_order = torch.cat([batch["sample_id"] for batch in first.train_dataloader()])
+        second_order = torch.cat([batch["sample_id"] for batch in second.train_dataloader()])
         torch.testing.assert_close(first_order, second_order, rtol=0, atol=0)
 
     def test_model_returns_ten_logits_per_image(self):
@@ -107,11 +107,11 @@ class CIFAR10Tests(unittest.TestCase):
     def test_cifar_preprocessing_preserves_rgb_shape_and_normalizes_channels(self):
         for augment in (False, True):
             with self.subTest(augment=augment):
-                dataset = BaselineDataset(
+                dataset = ClientDataset(
                     self.partition, dataset_name="cifar10", batch_size=4,
                     shuffle=False, augment=augment,
                 )
-                batch = next(iter(dataset.dataloader()))
+                batch = next(iter(dataset.train_dataloader()))
                 self.assertEqual(tuple(batch["image"].shape), (4, 3, 32, 32))
                 self.assertEqual(batch["label"].tolist(), dataset.train_partition["label"][:4])
                 self.assertTrue(torch.isfinite(batch["image"]).all())
@@ -121,7 +121,7 @@ class CIFAR10Tests(unittest.TestCase):
                     torch.testing.assert_close(batch["image"][0], (expected - 0.5) / 0.5)
 
     def test_cifar_model_trains_and_evaluates_with_fedprox(self):
-        dataset = BaselineDataset(
+        dataset = ClientDataset(
             self.partition, dataset_name="cifar10", batch_size=7, augment=False,
         )
         model = create_model("cifar10")

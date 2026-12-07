@@ -12,16 +12,14 @@ import torch
 from datasets import Dataset, DatasetDict, Features, Image as ImageFeature, Value
 from flwr.common import Code, EvaluateRes, FitRes, RecordDict, Status, ndarrays_to_parameters, parameters_to_ndarrays
 from flwr.server import History, Server
-from flwr_datasets import FederatedDataset
-from flwr_datasets.partitioner import DirichletPartitioner
+from flwr.server.strategy import FedAvg
 from PIL import Image
 from torch import nn
 from torch.utils.data import DataLoader
 
-from BaselineExperiment import BaselineExperiment
+from Dataset import ClientDataset, create_federated_dataset
+from Experiment import BaselineExperiment, FedAPENExperiment, get_params
 from FedAPEN import FedAPEN
-from FedAPENDataset import FedAPENDataset, create_federated_dataset
-from FedAPENExperiment import FedAPENExperiment, get_params
 from Model import CIFARCNN, FashionMNISTCNN, create_model
 from run import PlottingServer, create_apps, parse_args
 
@@ -41,9 +39,6 @@ class LocalDataset:
 
     def test_dataloader(self):
         return DataLoader(self.test_partition, batch_size=self.batch_size)
-
-    def dataloader(self, validation=False):
-        return self.test_dataloader() if validation else self.train_dataloader()
 
 
 class CountingLinear(nn.Linear):
@@ -145,8 +140,8 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(optimizer.param_groups[0]["lr"], 0.003)
         baseline = BaselineExperiment(nn.Linear(2, 2), self.dataset, optimizer="adam", momentum=0)
         baseline.fit(baseline.get_parameters({}), {"epochs": 1, "learning_rate": 0.004})
-        self.assertIsInstance(baseline.optimizer, torch.optim.Adam)
-        self.assertEqual(baseline.optimizer.param_groups[0]["lr"], 0.004)
+        self.assertIsInstance(baseline.shared_optimizer, torch.optim.Adam)
+        self.assertEqual(baseline.shared_optimizer.param_groups[0]["lr"], 0.004)
 
 
 class AggregationTests(unittest.TestCase):
@@ -207,12 +202,9 @@ class DatasetAndModelTests(unittest.TestCase):
             "test": Dataset.from_dict({"label": [index % 10 for index in range(20)], "id": list(range(100, 120))}),
         })
         with patch("flwr_datasets.federated_dataset.datasets.load_dataset", return_value=raw):
-            fedapen = create_federated_dataset("offline", 2, 0.3, 42)
+            fedapen = create_federated_dataset("offline", 2, 0.3, 42, merge_splits=True)
             fedapen_ids = set().union(*(set(fedapen.load_partition(cid)["id"]) for cid in range(2)))
-            baseline = FederatedDataset(
-                dataset="offline", seed=42,
-                partitioners={"train": DirichletPartitioner(num_partitions=2, partition_by="label", alpha=0.3, seed=42)},
-            )
+            baseline = create_federated_dataset("offline", 2, 0.3, 42, merge_splits=False)
             baseline_ids = set().union(*(set(baseline.load_partition(cid)["id"]) for cid in range(2)))
         self.assertEqual(fedapen_ids, set(range(120)))
         self.assertEqual(baseline_ids, set(range(100)))
@@ -249,7 +241,9 @@ class DatasetAndModelTests(unittest.TestCase):
              "label": [index % 10 for index in range(120)], "id": list(range(120))},
             features=Features({"image": ImageFeature(), "label": Value("int64"), "id": Value("int64")}),
         )
-        first, second = FedAPENDataset(partition), FedAPENDataset(partition)
+        dataset_options = dict(validation_fraction=1 / 6, adaptability_fraction=0.05, fedapen_preprocessing=True)
+        first = ClientDataset(partition, **dataset_options)
+        second = ClientDataset(partition, **dataset_options)
         sets = [set(subset["id"]) for subset in (first.train_partition, first.adaptability_partition, first.test_partition)]
         self.assertEqual([len(subset) for subset in sets], [95, 5, 20])
         self.assertEqual(set.union(*sets), set(range(120)))
@@ -261,7 +255,7 @@ class DatasetAndModelTests(unittest.TestCase):
     def test_empty_adaptability_partition_fails_clearly(self):
         partition = Dataset.from_dict({"image": [0] * 10, "label": [0] * 10})
         with self.assertRaisesRegex(ValueError, "nonempty"):
-            FedAPENDataset(partition)
+            ClientDataset(partition, adaptability_fraction=0.05)
 
     def test_model_factory_and_initialization(self):
         for dataset, model_type, shape in [

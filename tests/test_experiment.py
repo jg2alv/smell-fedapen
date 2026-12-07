@@ -8,7 +8,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset
 
-from BaselineExperiment import BaselineExperiment, get_params, set_params
+from Experiment import BaselineExperiment, get_params, set_params
 
 
 class DictDataset(Dataset):
@@ -29,9 +29,11 @@ class LocalDataset:
         self.test_partition = self.train_partition
         self.batch_size = batch_size
 
-    def dataloader(self, validation=False):
-        partition = self.test_partition if validation else self.train_partition
-        return DataLoader(partition, batch_size=self.batch_size, shuffle=False)
+    def train_dataloader(self):
+        return DataLoader(self.train_partition, batch_size=self.batch_size, shuffle=False)
+
+    def test_dataloader(self):
+        return DataLoader(self.test_partition, batch_size=self.batch_size, shuffle=False)
 
 
 class RecordingLinear(nn.Linear):
