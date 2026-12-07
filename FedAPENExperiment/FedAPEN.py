@@ -6,10 +6,11 @@ from flwr.server.strategy import FedAvg
 
 
 def mean_metrics(results):
-    if not results:
-        return {}
-    keys = set.union(*(set(metrics) for _, metrics in results))
-    return {key: float(np.mean([metrics[key] for _, metrics in results])) for key in sorted(keys)}
+    values = {}
+    for _, metrics in results:
+        for key, value in metrics.items():
+            values.setdefault(key, []).append(value)
+    return {key: float(np.mean(values[key])) for key in sorted(values)}
 
 
 class FedAPEN(FedAvg):
