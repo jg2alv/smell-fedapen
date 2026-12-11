@@ -1,4 +1,4 @@
-"""Run local Flower/PyTorch experiments with Fashion-MNIST or CIFAR-10."""
+"""Run local Flower/PyTorch image classification experiments."""
 
 import argparse
 from datetime import datetime
@@ -14,7 +14,7 @@ from flwr.server import Server, ServerApp, ServerAppComponents, ServerConfig, Si
 from flwr.server.strategy import FedAvg, FedProx
 from flwr.simulation import run_simulation
 
-from Dataset import ClientDataset, create_federated_dataset
+from Dataset import ClientDataset, create_federated_dataset, create_medmnist_federated_dataset
 from DatasetConfig import DATASETS
 from Experiment import BaselineExperiment, FedAPENExperiment, get_params
 from FedAPEN import FedAPEN
@@ -116,12 +116,20 @@ def create_apps(args, federated_dataset=None):
     spec = DATASETS[args.dataset]
     is_fedapen = args.strategy == "fedapen"
     use_personalization = args.use_smell or is_fedapen
+    adaptability_fraction = args.adaptability_fraction if use_personalization else None
     seed_everything(args.seed)
     torch.set_num_threads(1)
     if federated_dataset is None:
-        federated_dataset = create_federated_dataset(
-            spec.hub_path, args.num_clients, args.alpha, args.seed, merge_splits=is_fedapen,
-        )
+        if spec.hub_path is None:
+            federated_dataset = create_medmnist_federated_dataset(
+                args.dataset, args.num_clients, args.alpha, args.seed,
+                validation_fraction=args.validation_fraction,
+                adaptability_fraction=adaptability_fraction,
+            )
+        else:
+            federated_dataset = create_federated_dataset(
+                spec.hub_path, args.num_clients, args.alpha, args.seed, merge_splits=is_fedapen,
+            )
     # Load once before Ray workers start, avoiding simultaneous downloads.
     first_partition = federated_dataset.load_partition(0)
     declared_classes = getattr(first_partition.features["label"], "num_classes", None)
@@ -142,7 +150,7 @@ def create_apps(args, federated_dataset=None):
             partition, dataset_name=args.dataset, batch_size=args.batch_size,
             validation_fraction=args.validation_fraction, seed=client_seed,
             num_workers=args.num_workers, augment=args.augment,
-            adaptability_fraction=args.adaptability_fraction if use_personalization else None,
+            adaptability_fraction=adaptability_fraction,
             fedapen_preprocessing=is_fedapen, allow_small_adaptability=args.use_smell,
         )
         shared_model = create_classifier()

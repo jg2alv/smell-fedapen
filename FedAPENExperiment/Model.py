@@ -3,6 +3,7 @@
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torchvision.models import resnet18
 
 from DatasetConfig import DATASETS
 
@@ -53,8 +54,32 @@ class CIFARCNN(ImageClassifier):
         return torch.flatten(x, start_dim=1)
 
 
+class MedMNISTResNet18(ImageClassifier):
+    """ResNet-18 with a stem adapted to small MedMNIST images."""
+
+    def __init__(self, num_classes: int, *, input_shape=(3, 28, 28)) -> None:
+        super().__init__()
+        backbone = resnet18(weights=None, num_classes=num_classes)
+        backbone.conv1 = nn.Conv2d(
+            input_shape[0], 64, kernel_size=3, stride=1, padding=1, bias=False,
+        )
+        nn.init.kaiming_normal_(backbone.conv1.weight, mode="fan_out", nonlinearity="relu")
+        backbone.maxpool = nn.Identity()
+        head = backbone.fc
+        backbone.fc = nn.Identity()
+        self.backbone = backbone
+        self.fc = head
+
+    def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+        return self.backbone(x)
+
+
 # Each architecture returns flat features from forward_features before its linear head.
-MODEL_FACTORIES = {"fashion-cnn": FashionMNISTCNN, "cifar-cnn": CIFARCNN}
+MODEL_FACTORIES = {
+    "fashion-cnn": FashionMNISTCNN,
+    "cifar-cnn": CIFARCNN,
+    "resnet18": MedMNISTResNet18,
+}
 
 
 def create_model(dataset: str, initialization: str = "kaiming", *, output_size=None) -> nn.Module:

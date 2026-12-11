@@ -178,6 +178,7 @@ class FedAPENSmellExperiment(FedAPENExperiment):
 
     @torch.no_grad()
     def predict(self, loader, classifier):
+        """Return shared log-probabilities and private votes over the dataset classes."""
         shared_batches, private_batches, label_batches = [], [], []
         for batch in loader:
             images = batch["image"].to(self.device)
@@ -186,9 +187,11 @@ class FedAPENSmellExperiment(FedAPENExperiment):
             label_batches.append(batch["label"].to(self.device))
             if classifier is not None:
                 embedding = self.private_model(images).cpu().numpy()
-                private_batches.append(torch.as_tensor(
+                predicted = torch.as_tensor(
                     classifier.predict(embedding), dtype=torch.long, device=self.device,
-                ))
+                )
+                votes = F.one_hot(predicted, num_classes=shared.size(1))
+                private_batches.append(votes.to(dtype=shared.dtype))
 
         private = torch.cat(private_batches) if classifier is not None else None
         return torch.cat(shared_batches), private, torch.cat(label_batches)
@@ -196,7 +199,7 @@ class FedAPENSmellExperiment(FedAPENExperiment):
     def learn_lambda(self, config, classifier):
         shared, private, labels = self.predict(self.dataset.adaptability_dataloader(), classifier)
         shared_true = shared.gather(1, labels[:, None]).squeeze(1).exp()
-        private_true = private.eq(labels).to(shared_true.dtype)
+        private_true = private.gather(1, labels[:, None]).squeeze(1)
         optimizer = torch.optim.SGD(
             [self.lambda_i], lr=config.get("adaptability_learning_rate", self.adaptability_learning_rate),
         )
@@ -234,11 +237,8 @@ class FedAPENSmellExperiment(FedAPENExperiment):
             combined = shared
             effective_lambda = 0.0
             if private is not None:
-                # In log space, the one-hot vote adds probability only to the nearest label.
                 weight = self.lambda_i
-                combined = shared + torch.log1p(-weight)
-                rows = torch.arange(labels.numel(), device=self.device)
-                combined[rows, private] = torch.logaddexp(combined[rows, private], weight.log())
+                combined = torch.logaddexp(shared + torch.log1p(-weight), private.log() + weight.log())
                 effective_lambda = weight.item()
 
             predicted = combined.argmax(dim=1)
@@ -252,5 +252,5 @@ class FedAPENSmellExperiment(FedAPENExperiment):
                 "smell_private_trained": float(self.private_trained),
             }
             if private is not None:
-                metrics["accuracy_private"] = private.eq(labels).double().mean().item()
+                metrics["accuracy_private"] = private.argmax(dim=1).eq(labels).double().mean().item()
         return loss, labels.numel(), metrics

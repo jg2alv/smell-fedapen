@@ -1,10 +1,12 @@
 """Federated partitions and train, adaptability, and test loaders for each client."""
 
+from math import ceil
 import random
 
+import medmnist
 import numpy as np
 import torch
-from datasets import Dataset
+from datasets import ClassLabel, Dataset, Features, Image
 from flwr_datasets import FederatedDataset
 from flwr_datasets.partitioner import DirichletPartitioner
 from torch.utils.data import DataLoader
@@ -23,6 +25,47 @@ def create_federated_dataset(dataset_path, num_clients, alpha, seed, *, merge_sp
         },
         seed=seed,
     )
+
+
+def _medmnist_examples(images, labels):
+    for image, label in zip(images, labels, strict=True):
+        yield {"image": image, "label": int(label)}
+
+
+def create_medmnist_federated_dataset(
+    dataset_name, num_clients, alpha, seed, *, validation_fraction, adaptability_fraction=None,
+):
+    """Partition the official MedMNIST training split into Flower clients."""
+    info = medmnist.INFO[dataset_name]
+    medmnist_class = getattr(medmnist, info["python_class"])
+    source = medmnist_class(split="train", size=28, download=True)
+    labels = source.labels.reshape(-1)
+
+    # Match the two local splits: ceil for test and floor for adaptability.
+    for min_partition_size in range(10, len(labels) // num_clients + 1):
+        train_pool = min_partition_size - ceil(min_partition_size * validation_fraction)
+        if train_pool < 1:
+            continue
+        if adaptability_fraction is None or 1 <= int(train_pool * adaptability_fraction) < train_pool:
+            break
+    else:
+        raise ValueError(
+            f"{dataset_name} has too few training examples for {num_clients} clients "
+            "with the requested local test and adaptability fractions."
+        )
+
+    names = [info["label"][str(index)] for index in range(DATASETS[dataset_name].num_classes)]
+    partitioner = DirichletPartitioner(
+        num_partitions=num_clients, partition_by="label", alpha=alpha, seed=seed,
+        min_partition_size=min_partition_size,
+    )
+    # Local Ray workers can reuse the mapped Arrow file instead of copying all images.
+    partitioner.dataset = Dataset.from_generator(
+        _medmnist_examples,
+        gen_kwargs={"images": source.imgs, "labels": labels},
+        features=Features({"image": Image(), "label": ClassLabel(names=names)}),
+    )
+    return partitioner
 
 
 def seed_worker(worker_id):
