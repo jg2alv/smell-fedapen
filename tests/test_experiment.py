@@ -32,6 +32,9 @@ class LocalDataset:
     def train_dataloader(self):
         return DataLoader(self.train_partition, batch_size=self.batch_size, shuffle=False)
 
+    def reference_dataloader(self):
+        return self.train_dataloader()
+
     def test_dataloader(self):
         return DataLoader(self.test_partition, batch_size=self.batch_size, shuffle=False)
 
@@ -40,10 +43,14 @@ class RecordingLinear(nn.Linear):
     def __init__(self, in_features=2, out_features=2):
         super().__init__(in_features, out_features, bias=False)
         self.outputs = []
+        self.eval_batches = 0
 
     def forward(self, images):
         outputs = super().forward(images)
-        self.outputs.append(outputs.detach().clone())
+        if self.training:
+            self.outputs.append(outputs.detach().clone())
+        else:
+            self.eval_batches += 1
         return outputs
 
 
@@ -78,10 +85,11 @@ class ExperimentTests(unittest.TestCase):
 
         # Five examples in batches of two: three batches per epoch.
         self.assertEqual(len(model.outputs), 9)
+        self.assertEqual(model.eval_batches, 3)
         self.assertEqual(num_examples, 5)
         self.assertFalse(np.allclose(parameters[0], initial_parameters[0]))
         expected_loss = F.cross_entropy(
-            torch.cat(model.outputs), self.labels.repeat(3)
+            F.linear(self.images, torch.as_tensor(parameters[0])), self.labels,
         ).item()
         self.assertAlmostEqual(metrics["loss"], expected_loss, places=6)
 
@@ -107,7 +115,24 @@ class ExperimentTests(unittest.TestCase):
                 self.assertAlmostEqual(loss, expected_loss, places=6)
                 self.assertEqual(num_examples, 5)
                 self.assertAlmostEqual(metrics["accuracy"], 0.8)
+                self.assertAlmostEqual(metrics["balanced_accuracy"], 5 / 6)
+                self.assertEqual(set(metrics), {"accuracy", "balanced_accuracy", "loss", "f1"})
                 self.assertTrue(all(p.grad is None for p in model.parameters()))
+
+    def test_fit_scores_the_final_model_over_the_entire_imbalanced_partition(self):
+        images = torch.tensor([[1.0, 0.0]] * 4)
+        labels = torch.tensor([0, 0, 0, 1])
+        dataset = LocalDataset(images, labels, batch_size=3)
+        model = nn.Linear(2, 2, bias=False)
+        with torch.no_grad():
+            model.weight.copy_(torch.eye(2))
+        client = BaselineExperiment(model, dataset, learning_rate=0, device="cpu")
+
+        _, _, metrics = client.fit(get_params(model), {})
+
+        self.assertEqual(metrics["accuracy"], 0.75)
+        self.assertEqual(metrics["balanced_accuracy"], 0.5)
+        self.assertAlmostEqual(metrics["f1"], 3 / 7)
 
     def test_fedprox_uses_squared_distance_to_fixed_global_weights(self):
         images = torch.ones(2, 1)
@@ -125,10 +150,12 @@ class ExperimentTests(unittest.TestCase):
                 momentum=0.0,
                 device="cpu",
             )
-            parameters, _, _ = client.fit(
+            parameters, _, metrics = client.fit(
                 get_params(model), {"epochs": 1, "proximal_mu": proximal_mu}
             )
             results[proximal_mu] = parameters[0].reshape(-1)
+            logits = F.linear(images, torch.as_tensor(parameters[0]))
+            self.assertAlmostEqual(metrics["loss"], F.cross_entropy(logits, labels).item())
 
         # First step has zero proximal gradient. On step two the derivative
         # of (mu/2) * ||w - w_global||^2 is mu * (w - w_global).

@@ -1,7 +1,6 @@
 """Run local Flower/PyTorch image classification experiments."""
 
 import argparse
-from datetime import datetime
 import logging
 from pathlib import Path
 import random
@@ -18,6 +17,7 @@ from Dataset import ClientDataset, create_federated_dataset, create_medmnist_fed
 from DatasetConfig import DATASETS
 from Experiment import BaselineExperiment, FedAPENExperiment, get_params
 from FedAPEN import FedAPEN
+from metrics import save_metrics
 from Model import create_model
 from plots import plot_history
 from Smell import FedAPENSmellExperiment, PrivateSmellModel
@@ -29,6 +29,8 @@ class IgnoreWarnings(logging.Filter):
 
 logging.getLogger("flwr").addFilter(IgnoreWarnings())
 
+METRICS_PATH = Path(__file__).resolve().parent.parent / "output" / "metrics.json"
+
 if torch.cuda.is_available():
     DEVICE = torch.device("cuda")
     GPUS_PER_CLIENT = 1.0
@@ -38,12 +40,15 @@ else:
 
 
 class PlottingServer(Server):
-    def __init__(self, strategy, plot_directory):
+    def __init__(self, strategy, plot_directory, *, metrics_path, experiment):
         super().__init__(client_manager=SimpleClientManager(), strategy=strategy)
         self.plot_directory = Path(plot_directory)
+        self.metrics_path = Path(metrics_path)
+        self.experiment = experiment
 
     def fit(self, num_rounds, timeout):
         history, elapsed = super().fit(num_rounds=num_rounds, timeout=timeout)
+        save_metrics(history, self.metrics_path, self.experiment)
         paths = plot_history(history, self.plot_directory)
         print(f"{len(paths)} gráficos salvos em {self.plot_directory.resolve()}")
         return history, elapsed
@@ -215,10 +220,18 @@ def create_apps(args, federated_dataset=None):
                 strategy = FedProx(proximal_mu=args.mu, **strategy_kwargs)
             else:
                 strategy = FedAvg(**strategy_kwargs)
-        variant = f"{args.strategy}_smell" if args.use_smell else args.strategy
-        plot_directory = Path("../output/graficos") / f"{args.dataset}_{variant}_{datetime.now():%Y%m%d_%H%M%S_%f}"
+        plot_directory = Path("../output/graficos")
+        experiment = {
+            "dataset": args.dataset,
+            "strategy": args.strategy,
+            "seed": args.seed,
+            "use_smell": args.use_smell,
+            "embedding_dim": args.embedding_dim if args.use_smell else None,
+        }
         return ServerAppComponents(
-            server=PlottingServer(strategy, plot_directory),
+            server=PlottingServer(
+                strategy, plot_directory, metrics_path=METRICS_PATH, experiment=experiment,
+            ),
             config=ServerConfig(num_rounds=args.num_rounds),
         )
 

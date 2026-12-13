@@ -18,7 +18,6 @@ class FedAPEN(FedAvg):
         kwargs.setdefault("fit_metrics_aggregation_fn", mean_metrics)
         kwargs.setdefault("evaluate_metrics_aggregation_fn", mean_metrics)
         super().__init__(**kwargs)
-        self.best_mean_accuracy = 0.0
 
     def __repr__(self):
         return f"FedAPEN(accept_failures={self.accept_failures})"
@@ -43,7 +42,4 @@ class FedAPEN(FedAvg):
         metrics = self.evaluate_metrics_aggregation_fn([
             (result.num_examples, result.metrics) for _, result in results
         ])
-        if "accuracy" in metrics:
-            self.best_mean_accuracy = max(self.best_mean_accuracy, metrics["accuracy"])
-            metrics["bmta"] = self.best_mean_accuracy
         return loss, metrics

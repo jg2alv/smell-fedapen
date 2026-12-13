@@ -1,16 +1,26 @@
 """Private SMELL pair training and nearest-neighbor personalization."""
 
+import math
 import random
 
 import torch
-from sklearn.metrics import f1_score
 from sklearn.neighbors import KNeighborsClassifier
 from torch import nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from Dataset import seed_worker
-from Experiment import FedAPENExperiment, proximal_penalty, set_params
+from Experiment import FedAPENExperiment, classification_metrics, proximal_penalty, set_params
+
+
+def fit_knn(embeddings, labels):
+    classifier = KNeighborsClassifier(n_neighbors=1, metric="euclidean")
+    return classifier.fit(embeddings, labels)
+
+
+def private_votes(predictions, shared):
+    labels = torch.as_tensor(predictions, dtype=torch.long, device=shared.device)
+    return F.one_hot(labels, num_classes=shared.size(1)).to(dtype=shared.dtype)
 
 
 class PairDataset(Dataset):
@@ -98,7 +108,7 @@ class FedAPENSmellExperiment(FedAPENExperiment):
         self.state[self.personalization_state_key]["private_trained"] = self.private_trained
 
     def train_round(self, data_loader, epochs, config):
-        return self.training_loop(data_loader, epochs, proximal_mu=config.get("proximal_mu", 0.0))
+        self.training_loop(data_loader, epochs, proximal_mu=config.get("proximal_mu", 0.0))
 
     def training_loop(self, data_loader, epochs, *, proximal_mu=0.0):
         if proximal_mu != 0:
@@ -119,8 +129,6 @@ class FedAPENSmellExperiment(FedAPENExperiment):
 
         self.shared_model.train()
         self.private_model.train()
-        shared_loss_sum = smell_loss_sum = 0.0
-        num_images = num_pairs = shared_correct = 0
         for epoch in range(epochs):
             for batch in data_loader:
                 images = batch["image"].to(self.device)
@@ -132,10 +140,6 @@ class FedAPENSmellExperiment(FedAPENExperiment):
                     loss = loss + proximal_penalty(self.shared_model, global_parameters, proximal_mu)
                 loss.backward()
                 self.shared_optimizer.step()
-
-                shared_loss_sum += loss.item() * labels.numel()
-                shared_correct += logits.argmax(dim=1).eq(labels).sum().item()
-                num_images += labels.numel()
 
             if pair_loader is None:
                 continue
@@ -150,19 +154,7 @@ class FedAPENSmellExperiment(FedAPENExperiment):
                 )
                 loss.backward()
                 self.private_optimizer.step()
-
-                smell_loss_sum += loss.item() * similar.numel()
-                num_pairs += similar.numel()
-
-        metrics = {
-            "loss_shared": shared_loss_sum / num_images,
-            "accuracy_shared": shared_correct / num_images,
-            "smell_training_skipped": float(pair_loader is None),
-        }
-        if num_pairs:
-            self.private_trained = True
-            metrics["loss_smell"] = smell_loss_sum / num_pairs
-        return metrics
+                self.private_trained = True
 
     @torch.no_grad()
     def build_knn(self):
@@ -172,9 +164,7 @@ class FedAPENSmellExperiment(FedAPENExperiment):
             embeddings.append(self.private_model(images).cpu())
             labels.append(batch["label"])
 
-        classifier = KNeighborsClassifier(n_neighbors=1, metric="euclidean")
-        classifier.fit(torch.cat(embeddings).numpy(), torch.cat(labels).numpy())
-        return classifier
+        return fit_knn(torch.cat(embeddings).numpy(), torch.cat(labels).numpy())
 
     @torch.no_grad()
     def predict(self, loader, classifier):
@@ -187,14 +177,53 @@ class FedAPENSmellExperiment(FedAPENExperiment):
             label_batches.append(batch["label"].to(self.device))
             if classifier is not None:
                 embedding = self.private_model(images).cpu().numpy()
-                predicted = torch.as_tensor(
-                    classifier.predict(embedding), dtype=torch.long, device=self.device,
-                )
-                votes = F.one_hot(predicted, num_classes=shared.size(1))
-                private_batches.append(votes.to(dtype=shared.dtype))
+                private_batches.append(private_votes(classifier.predict(embedding), shared))
 
         private = torch.cat(private_batches) if classifier is not None else None
         return torch.cat(shared_batches), private, torch.cat(label_batches)
+
+    def combine_predictions(self, shared, private):
+        if private is None:
+            return shared
+        weight = self.lambda_i
+        return torch.logaddexp(shared + torch.log1p(-weight), private.log() + weight.log())
+
+    @torch.no_grad()
+    def score_predictions(self, shared, private, labels):
+        combined = self.combine_predictions(shared, private)
+        # With lambda=1, a missed 1-NN vote gives the true class zero probability.
+        log_floor = math.log(torch.finfo(combined.dtype).tiny)
+        loss = F.nll_loss(combined.clamp_min(log_floor), labels.to(combined.device)).item()
+        metrics = classification_metrics(
+            labels, combined.argmax(dim=1), loss,
+            shared_predictions=shared.argmax(dim=1),
+            private_predictions=private.argmax(dim=1) if private is not None else None,
+        )
+        metrics["lambda"] = self.lambda_i.item() if private is not None else 0.0
+        return labels.numel(), metrics
+
+    @torch.no_grad()
+    def score_training_partition(self):
+        self.set_eval_mode()
+        use_private = self.private_trained and len(self.dataset.train_partition) > 1
+        shared_batches, embeddings, label_batches = [], [], []
+        for batch in self.dataset.reference_dataloader():
+            images = batch["image"].to(self.device)
+            shared_batches.append(self.shared_model(images).double().log_softmax(dim=1))
+            label_batches.append(batch["label"])
+            if use_private:
+                embeddings.append(self.private_model(images).cpu())
+
+        shared, labels = torch.cat(shared_batches), torch.cat(label_batches)
+        private = None
+        if use_private:
+            reference_labels = labels.numpy()
+            classifier = fit_knn(torch.cat(embeddings).numpy(), reference_labels)
+            # Querying the fitted rows with X=None excludes each row from its own neighbors.
+            nearest = classifier.kneighbors(return_distance=False)[:, 0]
+            private = private_votes(reference_labels[nearest], shared)
+
+        return self.score_predictions(shared, private, labels)
 
     def learn_lambda(self, config, classifier):
         shared, private, labels = self.predict(self.dataset.adaptability_dataloader(), classifier)
@@ -223,8 +252,7 @@ class FedAPENSmellExperiment(FedAPENExperiment):
     def evaluate(self, parameters, config):
         self.seed_round(config)
         set_params(self.shared_model, parameters)
-        self.shared_model.eval()
-        self.private_model.eval()
+        self.set_eval_mode()
         classifier = None
         if self.private_trained:
             classifier = self.build_knn()
@@ -233,24 +261,5 @@ class FedAPENSmellExperiment(FedAPENExperiment):
             self.save_state()
 
         shared, private, labels = self.predict(self.dataset.test_dataloader(), classifier)
-        with torch.no_grad():
-            combined = shared
-            effective_lambda = 0.0
-            if private is not None:
-                weight = self.lambda_i
-                combined = torch.logaddexp(shared + torch.log1p(-weight), private.log() + weight.log())
-                effective_lambda = weight.item()
-
-            predicted = combined.argmax(dim=1)
-            loss = F.nll_loss(combined, labels).item()
-            metrics = {
-                "loss": loss,
-                "accuracy": predicted.eq(labels).double().mean().item(),
-                "accuracy_shared": shared.argmax(dim=1).eq(labels).double().mean().item(),
-                "f1": float(f1_score(labels.cpu(), predicted.cpu(), average="macro", zero_division=0)),
-                "lambda": effective_lambda,
-                "smell_private_trained": float(self.private_trained),
-            }
-            if private is not None:
-                metrics["accuracy_private"] = private.argmax(dim=1).eq(labels).double().mean().item()
-        return loss, labels.numel(), metrics
+        num_examples, metrics = self.score_predictions(shared, private, labels)
+        return metrics["loss"], num_examples, metrics

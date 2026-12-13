@@ -33,6 +33,38 @@ def proximal_penalty(model, global_parameters, proximal_mu):
     return (proximal_mu / 2.0) * squared_distance
 
 
+def accuracy_scores(labels, predictions):
+    correct = predictions.eq(labels)
+    support = torch.bincount(labels)
+    hits = torch.bincount(labels[correct], minlength=support.numel())
+    present = support > 0
+    balanced = (hits[present].double() / support[present]).mean().item()
+    return correct.double().mean().item(), balanced
+
+
+def classification_metrics(labels, final_predictions, loss, *, shared_predictions=None, private_predictions=None):
+    labels = labels.cpu()
+    final_predictions = final_predictions.cpu()
+    metrics = {
+        "loss": loss,
+        "f1": float(f1_score(labels, final_predictions, average="macro", zero_division=0)),
+    }
+    accuracy, balanced = accuracy_scores(labels, final_predictions)
+    if shared_predictions is None:
+        metrics.update(accuracy=accuracy, balanced_accuracy=balanced)
+        return metrics
+
+    metrics.update(accuracy_final=accuracy, balanced_accuracy_final=balanced)
+    metrics["accuracy_global"], metrics["balanced_accuracy_global"] = accuracy_scores(
+        labels, shared_predictions.cpu(),
+    )
+    if private_predictions is not None:
+        metrics["accuracy_local"], metrics["balanced_accuracy_local"] = accuracy_scores(
+            labels, private_predictions.cpu(),
+        )
+    return metrics
+
+
 class ImageExperiment(NumPyClient):
     """Common Flower lifecycle for training and returning the shared model."""
 
@@ -71,10 +103,44 @@ class ImageExperiment(NumPyClient):
         learning_rate = config.get("learning_rate", self.learning_rate)
         momentum = config.get("momentum", self.momentum)
         self.reset_optimizers(learning_rate, momentum)
-        metrics = self.train_round(
+        self.train_round(
             self.dataset.train_dataloader(), config.get("epochs", self.epochs), config,
         )
-        return self.get_parameters(config), len(self.dataset.train_partition), metrics
+        num_examples, metrics = self.score_training_partition()
+        return self.get_parameters(config), num_examples, metrics
+
+    def set_eval_mode(self):
+        self.shared_model.eval()
+
+    def classification_logits(self, images):
+        return self.shared_model(images), None, None
+
+    @torch.no_grad()
+    def score_classifier(self, loader):
+        self.set_eval_mode()
+        labels_all, final_predictions, shared_predictions, private_predictions = [], [], [], []
+        loss_sum = 0.0
+        for batch in loader:
+            images = batch["image"].to(self.device)
+            labels = batch["label"].to(self.device)
+            final, shared, private = self.classification_logits(images)
+            final_predictions.append(final.argmax(dim=1).cpu())
+            if shared is not None:
+                shared_predictions.append(shared.argmax(dim=1).cpu())
+                private_predictions.append(private.argmax(dim=1).cpu())
+            labels_all.append(labels.cpu())
+            loss_sum += F.cross_entropy(final, labels, reduction="sum").item()
+
+        labels = torch.cat(labels_all)
+        metrics = classification_metrics(
+            labels, torch.cat(final_predictions), loss_sum / labels.numel(),
+            shared_predictions=torch.cat(shared_predictions) if shared_predictions else None,
+            private_predictions=torch.cat(private_predictions) if private_predictions else None,
+        )
+        return labels.numel(), metrics
+
+    def score_training_partition(self):
+        return self.score_classifier(self.dataset.reference_dataloader())
 
 
 class BaselineExperiment(ImageExperiment):
@@ -103,10 +169,9 @@ class BaselineExperiment(ImageExperiment):
         global_parameters = None
         if proximal_mu != 0:
             global_parameters = tuple(weight.detach().clone() for weight in self.shared_model.parameters())
-        _, metrics = self.training_loop(
+        self.training_loop(
             data_loader, epochs=epochs, proximal_mu=proximal_mu, global_parameters=global_parameters,
         )
-        return metrics
 
     def training_loop(self, data_loader, *, epochs=None, proximal_mu=0.0, global_parameters=None):
         """Minimize CE + mu/2 * ||w-w_global||² over all requested epochs."""
@@ -115,7 +180,6 @@ class BaselineExperiment(ImageExperiment):
             global_parameters = tuple(weight.detach().to(self.device) for weight in global_parameters)
 
         self.shared_model.train()
-        total_loss, correct, num_examples = 0.0, 0, 0
         for _ in range(epochs):
             for batch in data_loader:
                 images = batch["image"].to(self.device)
@@ -128,43 +192,10 @@ class BaselineExperiment(ImageExperiment):
                 loss.backward()
                 self.shared_optimizer.step()
 
-                batch_size = labels.size(0)
-                total_loss += loss.item() * batch_size
-                correct += (outputs.argmax(dim=1) == labels).sum().item()
-                num_examples += batch_size
-
-        loss = total_loss / num_examples
-        return float(loss), {"loss": float(loss), "accuracy": correct / num_examples}
-
     def evaluate(self, parameters, config):
         set_params(self.shared_model, parameters)
-        loss, metrics = self.validation_loop(self.dataset.test_dataloader())
-        return loss, len(self.dataset.test_partition), metrics
-
-    def validation_loop(self, data_loader):
-        """Return sample-weighted mean CE, accuracy and macro F1, without mu."""
-        self.shared_model.eval()
-        total_loss, correct, num_examples = 0.0, 0, 0
-        predictions, labels_all = [], []
-        with torch.no_grad():
-            for batch in data_loader:
-                images = batch["image"].to(self.device)
-                labels = batch["label"].to(self.device)
-                outputs = self.shared_model(images)
-                batch_size = labels.size(0)
-                total_loss += self.criterion(outputs, labels).item() * batch_size
-                predicted = outputs.argmax(dim=1)
-                correct += (predicted == labels).sum().item()
-                num_examples += batch_size
-                predictions.extend(predicted.cpu().tolist())
-                labels_all.extend(labels.cpu().tolist())
-
-        loss = total_loss / num_examples
-        return float(loss), {
-            "loss": float(loss),
-            "accuracy": correct / num_examples,
-            "f1": float(f1_score(labels_all, predictions, average="macro")),
-        }
+        num_examples, metrics = self.score_classifier(self.dataset.test_dataloader())
+        return metrics["loss"], num_examples, metrics
 
 
 class FedAPENExperiment(ImageExperiment):
@@ -223,14 +254,12 @@ class FedAPENExperiment(ImageExperiment):
         return result
 
     def train_round(self, data_loader, epochs, config):
-        return self.training_loop(data_loader, epochs)
+        self.training_loop(data_loader, epochs)
 
     def training_loop(self, data_loader, epochs):
         self.private_model.train()
         self.shared_model.train()
         weight = self.lambda_i.detach()
-        private_loss_sum, shared_loss_sum = 0.0, 0.0
-        private_correct, shared_correct, num_examples = 0, 0, 0
         for _ in range(epochs):
             for batch in data_loader:
                 images = batch["image"].to(self.device)
@@ -257,22 +286,24 @@ class FedAPENExperiment(ImageExperiment):
                 shared_loss.backward()
                 self.private_optimizer.step()
                 self.shared_optimizer.step()
-                batch_size = labels.size(0)
-                private_loss_sum += private_loss.item() * batch_size
-                shared_loss_sum += shared_loss.item() * batch_size
-                private_correct += (private_logits.argmax(1) == labels).sum().item()
-                shared_correct += (shared_logits.argmax(1) == labels).sum().item()
-                num_examples += batch_size
-        return {
-            "loss_private": private_loss_sum / num_examples,
-            "loss_shared": shared_loss_sum / num_examples,
-            "accuracy_private": private_correct / num_examples,
-            "accuracy_shared": shared_correct / num_examples,
-        }
+
+    def set_eval_mode(self):
+        super().set_eval_mode()
+        self.private_model.eval()
+
+    def classification_logits(self, images):
+        private = self.private_model(images)
+        shared = self.shared_model(images)
+        combined = self.lambda_i * private + (1 - self.lambda_i) * shared
+        return combined, shared, private
+
+    def score_classifier(self, loader):
+        num_examples, metrics = super().score_classifier(loader)
+        metrics["lambda"] = self.lambda_i.item()
+        return num_examples, metrics
 
     def learn_lambda(self, config):
-        self.private_model.eval()
-        self.shared_model.eval()
+        self.set_eval_mode()
         self.lambda_optimizer = torch.optim.SGD(
             [self.lambda_i], lr=config.get("adaptability_learning_rate", self.adaptability_learning_rate),
         )
@@ -296,24 +327,5 @@ class FedAPENExperiment(ImageExperiment):
         set_params(self.shared_model, parameters)
         self.learn_lambda(config)
         self.save_state()
-        loss_sum, num_examples = 0.0, 0
-        predictions, all_labels = [], []
-        with torch.no_grad():
-            for batch in self.dataset.test_dataloader():
-                images = batch["image"].to(self.device)
-                labels = batch["label"].to(self.device)
-                logits = (
-                    self.lambda_i * self.private_model(images)
-                    + (1 - self.lambda_i) * self.shared_model(images)
-                )
-                loss_sum += F.cross_entropy(logits, labels).item() * labels.size(0)
-                num_examples += labels.size(0)
-                predictions.extend(logits.argmax(1).cpu().tolist())
-                all_labels.extend(labels.cpu().tolist())
-        loss = loss_sum / num_examples
-        accuracy = sum(pred == label for pred, label in zip(predictions, all_labels)) / num_examples
-        return loss, num_examples, {
-            "loss": loss, "accuracy": accuracy,
-            "f1": float(f1_score(all_labels, predictions, average="macro", zero_division=0)),
-            "lambda": self.lambda_i.item(),
-        }
+        num_examples, metrics = self.score_classifier(self.dataset.test_dataloader())
+        return metrics["loss"], num_examples, metrics

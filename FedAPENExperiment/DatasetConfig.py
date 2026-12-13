@@ -29,7 +29,7 @@ DATASETS = {
     ),
     "cifar10": DatasetSpec(
         hub_path="uoft-cs/cifar10", input_shape=(3, 32, 32),
-        num_classes=10, model_name="cifar-cnn", image_column="img",
+        num_classes=10, model_name="resnet50", image_column="img",
         baseline_normalization=((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
         fedapen_normalization=((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010)),
     ),

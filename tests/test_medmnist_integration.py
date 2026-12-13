@@ -1,4 +1,4 @@
-"""Exercise the MedMNIST clients through the integrated runner without downloads."""
+"""Exercise the ResNet clients through the integrated runner without downloads."""
 
 from types import SimpleNamespace
 import unittest
@@ -18,7 +18,7 @@ from run import create_apps, parse_args
 MEDMNIST_DATASETS = (("bloodmnist", "BloodMNIST", 8), ("pathmnist", "PathMNIST", 9))
 
 
-class MedMNISTIntegrationTests(unittest.TestCase):
+class ResNetIntegrationTests(unittest.TestCase):
     def test_partitioning_uses_only_the_official_training_split(self):
         image_ids = np.arange(96, dtype=np.uint8)
         images = np.broadcast_to(image_ids[:, None, None, None], (96, 28, 28, 3)).copy()
@@ -55,14 +55,24 @@ class MedMNISTIntegrationTests(unittest.TestCase):
                 with self.subTest(dataset=name, use_smell=embedding_dim is not None):
                     self.exercise_round(name, num_classes, embedding_dim)
 
-    def exercise_round(self, name, num_classes, embedding_dim):
+    def test_fedapen_round_for_cifar10_with_and_without_smell(self):
+        for embedding_dim in (None, 7):
+            with self.subTest(use_smell=embedding_dim is not None):
+                self.exercise_round(
+                    "cifar10", 10, embedding_dim, image_column="img", image_size=32, feature_dim=2048,
+                )
+
+    def exercise_round(
+        self, name, num_classes, embedding_dim, *, image_column="image", image_size=28, feature_dim=512,
+    ):
         rng = np.random.default_rng(27)
+        images = rng.integers(0, 256, (8, image_size, image_size, 3), dtype=np.uint8)
         partition = Dataset.from_dict(
             {
-                "image": [Image.fromarray(rng.integers(0, 256, (28, 28, 3), dtype=np.uint8)) for _ in range(8)],
+                image_column: [Image.fromarray(image) for image in images],
                 "label": [0, num_classes - 1] * 4,
             },
-            features=Features({"image": ImageFeature(), "label": ClassLabel(num_classes=num_classes)}),
+            features=Features({image_column: ImageFeature(), "label": ClassLabel(num_classes=num_classes)}),
         )
         federated = Mock()
         federated.load_partition.return_value = partition
@@ -74,18 +84,24 @@ class MedMNISTIntegrationTests(unittest.TestCase):
             *(["--use-smell", "--embedding-dim", str(embedding_dim)] if embedding_dim is not None else []),
         ])
         self.assertEqual(args.embedding_dim, embedding_dim if embedding_dim is not None else 64)
+        loader = "create_federated_dataset" if name == "cifar10" else "create_medmnist_federated_dataset"
         with (
             patch("run.ClientApp", side_effect=lambda client_fn: client_fn),
             patch("run.DEVICE", "cpu"),
-            patch("run.create_medmnist_federated_dataset", return_value=federated) as create_dataset,
+            patch(f"run.{loader}", return_value=federated) as create_dataset,
         ):
             client_fn, server_app = create_apps(args)
-            create_dataset.assert_called_once_with(
-                name, 1, args.alpha, args.seed, validation_fraction=0.125, adaptability_fraction=0.2,
-            )
+            if name == "cifar10":
+                create_dataset.assert_called_once_with(
+                    "uoft-cs/cifar10", 1, args.alpha, args.seed, merge_splits=True,
+                )
+            else:
+                create_dataset.assert_called_once_with(
+                    name, 1, args.alpha, args.seed, validation_fraction=0.125, adaptability_fraction=0.2,
+                )
             strategy = server_app._server_fn(None).server.strategy
             parameters = strategy.initial_parameters
-            self.assertEqual(parameters_to_ndarrays(parameters)[-2].shape, (num_classes, 512))
+            self.assertEqual(parameters_to_ndarrays(parameters)[-2].shape, (num_classes, feature_dim))
             context = Context(1, 1, {"partition-id": 0}, RecordDict(), {})
             manager = Mock()
             manager.num_available.return_value = 1
@@ -110,14 +126,15 @@ class MedMNISTIntegrationTests(unittest.TestCase):
 
         client = recreated.numpy_client
         torch.testing.assert_close(client.private_model.state_dict()[head_key], trained_head)
+        for metric in ("accuracy_local", "balanced_accuracy_local", "accuracy_final", "loss", "f1", "lambda"):
+            self.assertTrue(np.isfinite(fit_result.metrics[metric]))
+            self.assertTrue(np.isfinite(evaluation.metrics[metric]))
         if embedding_dim is None:
-            self.assertEqual(tuple(trained_head.shape), (num_classes, 512))
-            self.assertNotIn("loss_smell", fit_result.metrics)
+            self.assertEqual(tuple(trained_head.shape), (num_classes, feature_dim))
             return
 
-        self.assertTrue(np.isfinite(fit_result.metrics["loss_smell"]))
-        self.assertEqual(evaluation.metrics["smell_private_trained"], 1.0)
-        self.assertEqual(tuple(trained_head.shape), (embedding_dim, 512))
+        self.assertTrue(client.private_trained)
+        self.assertEqual(tuple(trained_head.shape), (embedding_dim, feature_dim))
         knn = client.build_knn()
         self.assertEqual(knn.n_neighbors, 1)
         self.assertEqual(knn.classes_.tolist(), [0, num_classes - 1])

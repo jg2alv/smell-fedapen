@@ -3,6 +3,7 @@
 import unittest
 from contextlib import redirect_stdout
 import io
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -20,7 +21,7 @@ from torch.utils.data import DataLoader
 from Dataset import ClientDataset, create_federated_dataset
 from Experiment import BaselineExperiment, FedAPENExperiment, get_params
 from FedAPEN import FedAPEN
-from Model import CIFARCNN, FashionMNISTCNN, create_model
+from Model import CIFARResNet50, FashionMNISTCNN, create_model
 from run import PlottingServer, create_apps, parse_args
 
 
@@ -34,6 +35,9 @@ class LocalDataset:
     def train_dataloader(self):
         return DataLoader(self.train_partition, batch_size=self.batch_size)
 
+    def reference_dataloader(self):
+        return self.train_dataloader()
+
     def adaptability_dataloader(self):
         return DataLoader(self.adaptability_partition, batch_size=self.batch_size)
 
@@ -45,9 +49,13 @@ class CountingLinear(nn.Linear):
     def __init__(self):
         super().__init__(2, 2, bias=False)
         self.forward_calls = 0
+        self.eval_calls = 0
 
     def forward(self, images):
-        self.forward_calls += 1
+        if self.training:
+            self.forward_calls += 1
+        else:
+            self.eval_calls += 1
         return super().forward(images)
 
 
@@ -82,10 +90,13 @@ class ClientTests(unittest.TestCase):
 
     def test_training_keeps_lambda_fixed_and_uses_one_forward_per_model_per_batch(self):
         client = self.client()
-        parameters, count, _ = client.fit(client.get_parameters({}), {"epochs": 3})
+        parameters, count, metrics = client.fit(client.get_parameters({}), {"epochs": 3})
         self.assertEqual(client.private_model.forward_calls, 6)
         self.assertEqual(client.shared_model.forward_calls, 6)
+        self.assertEqual(client.private_model.eval_calls, 2)
+        self.assertEqual(client.shared_model.eval_calls, 2)
         self.assertEqual(client.lambda_i.item(), 0.5)
+        self.assertEqual(metrics["lambda"], 0.5)
         self.assertIsNone(client.lambda_i.grad)
         self.assertEqual(count, 3)
         self.assertEqual(len(parameters), len(client.shared_model.state_dict()))
@@ -125,7 +136,13 @@ class ClientTests(unittest.TestCase):
         )
         self.assertEqual(client.lambda_i.item(), 1.0)
         self.assertEqual(state["fedapen.personalization"]["lambda_i"], 1.0)
-        self.assertEqual(metrics["accuracy"], 1.0)
+        self.assertEqual(metrics["accuracy_final"], 1.0)
+        self.assertEqual(metrics["accuracy_global"], 0.0)
+        self.assertEqual(metrics["accuracy_local"], 1.0)
+        self.assertEqual(metrics["balanced_accuracy_local"], 1.0)
+        self.assertEqual(metrics["balanced_accuracy_global"], 0.0)
+        self.assertEqual(metrics["balanced_accuracy_final"], 1.0)
+        self.assertEqual(metrics["lambda"], 1.0)
         self.assertEqual(count, 3)
         self.assertTrue(np.isfinite(loss))
         for before, after in zip(initial_shared + initial_private, get_params(shared) + get_params(private)):
@@ -150,40 +167,42 @@ class AggregationTests(unittest.TestCase):
         results = []
         for size, value in [(1, 2), (99, 6)]:
             arrays = [np.array([value], dtype=np.float32), np.array(value, dtype=np.int64)]
-            result = FitRes(Status(Code.OK, ""), ndarrays_to_parameters(arrays), size, {"accuracy": value / 10})
+            result = FitRes(Status(Code.OK, ""), ndarrays_to_parameters(arrays), size, {"accuracy_final": value / 10})
             results.append((None, result))
         parameters, metrics = strategy.aggregate_fit(1, results, [])
         arrays = parameters_to_ndarrays(parameters)
         np.testing.assert_array_equal(arrays[0], np.array([4], dtype=np.float32))
         self.assertEqual(arrays[1].dtype, np.int64)
         self.assertEqual(arrays[1].item(), 4)
-        self.assertAlmostEqual(metrics["accuracy"], 0.4)
+        self.assertAlmostEqual(metrics["accuracy_final"], 0.4)
 
-    def test_mean_accuracy_and_bmta_are_client_means(self):
+    def test_evaluation_averages_current_client_metrics(self):
         strategy = FedAPEN(accept_failures=False)
         def results(accuracies):
             return [
-                (None, EvaluateRes(Status(Code.OK, ""), 2.0, count, {"accuracy": accuracy}))
+                (None, EvaluateRes(Status(Code.OK, ""), 2.0, count, {"accuracy_final": accuracy}))
                 for count, accuracy in zip((1, 99), accuracies)
             ]
         _, first = strategy.aggregate_evaluate(1, results((0.9, 0.1)), [])
         _, second = strategy.aggregate_evaluate(2, results((0.2, 0.4)), [])
-        self.assertEqual(first["accuracy"], 0.5)
-        self.assertAlmostEqual(second["accuracy"], 0.3)
-        self.assertEqual(second["bmta"], 0.5)
+        self.assertEqual(first, {"accuracy_final": 0.5})
+        self.assertEqual(set(second), {"accuracy_final"})
+        self.assertAlmostEqual(second["accuracy_final"], 0.3)
         self.assertEqual(strategy.aggregate_evaluate(3, results((1.0, 1.0)), [RuntimeError()]), (None, {}))
-        self.assertEqual(strategy.best_mean_accuracy, 0.5)
 
 
 class DatasetAndModelTests(unittest.TestCase):
-    def test_server_exports_charts_after_training_and_returns_original_history(self):
+    def test_server_exports_metrics_and_charts_after_training_and_returns_original_history(self):
         history = History()
         history.add_metrics_distributed_fit(1, {"loss": 0.8})
         history.add_metrics_distributed(1, {"accuracy": 0.75})
         history.add_loss_distributed(1, 0.4)
         output = io.StringIO()
         with TemporaryDirectory() as directory:
-            server = PlottingServer(FedAvg(), Path(directory))
+            plot_directory = Path(directory) / "graficos"
+            metrics_path = Path(directory) / "metrics.json"
+            experiment = {"dataset": "cifar10", "strategy": "fedavg", "seed": 42, "use_smell": False}
+            server = PlottingServer(FedAvg(), plot_directory, metrics_path=metrics_path, experiment=experiment)
             with patch.object(Server, "fit", return_value=(history, 1.25)) as fit:
                 with redirect_stdout(output):
                     result, elapsed = server.fit(num_rounds=1, timeout=None)
@@ -191,10 +210,17 @@ class DatasetAndModelTests(unittest.TestCase):
             self.assertIs(result, history)
             self.assertEqual(elapsed, 1.25)
             self.assertEqual(
-                {path.name for path in Path(directory).glob("*.png")},
-                {"treino_loss.png", "avaliacao_accuracy.png", "avaliacao_loss.png"},
+                {path.name for path in plot_directory.glob("*.png")},
+                {"train_loss.png", "test_accuracy.png", "test_loss.png"},
             )
-            self.assertIn(str(Path(directory).resolve()), output.getvalue())
+            self.assertEqual(json.loads(metrics_path.read_text(encoding="utf-8")), {
+                "experiment": experiment,
+                "metrics": {
+                    "train": {"loss": [0.8]},
+                    "test": {"accuracy": [0.75], "loss": [0.4]},
+                },
+            })
+            self.assertIn(str(plot_directory.resolve()), output.getvalue())
 
     def test_official_splits_are_merged_only_for_fedapen(self):
         raw = DatasetDict({
@@ -260,7 +286,7 @@ class DatasetAndModelTests(unittest.TestCase):
     def test_model_factory_and_initialization(self):
         for dataset, model_type, shape in [
             ("fashion-mnist", FashionMNISTCNN, (2, 1, 28, 28)),
-            ("cifar10", CIFARCNN, (2, 3, 32, 32)),
+            ("cifar10", CIFARResNet50, (2, 3, 32, 32)),
         ]:
             model = create_model(dataset)
             self.assertIsInstance(model, model_type)
